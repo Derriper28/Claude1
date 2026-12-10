@@ -1,5 +1,6 @@
 %% Deformacion en tiempo real - ESP32 + ADS1115 + puente de galgas
-% Cerrar la figura para terminar. Al final guarda los datos en un .csv
+% Cerrar la figura para terminar. Los datos se guardan en un .csv MIENTRAS se mide
+% (cada ~1 s), asi que no se pierden aunque se detenga con Ctrl+C o el boton Stop.
 %
 % UNIDADES: la deformacion es adimensional (alargamiento / longitud).
 %   1 ue (microdeformacion) = 1e-6 = 1 micrometro por metro
@@ -28,6 +29,10 @@ LSB = 0.256/32768;     % voltios por cuenta con GAIN_SIXTEEN (7.8125 uV)
 tTara   = 3;           % segundos para calcular el cero (barra sin carga, sin tocar)
 ventana = 10;          % segundos visibles en la grafica
 nProm   = 25;          % muestras del promedio movil (25 a 250 SPS = 0.1 s)
+
+% Carpeta donde se guarda el .csv: la misma del script (si no, la carpeta actual)
+carpeta = fileparts(mfilename("fullpath"));
+if strlength(carpeta) == 0, carpeta = pwd; end
 
 switch config
     case "flexion4", N = 4;
@@ -81,10 +86,22 @@ xlabel(ax, "Tiempo [s]");
 ylabel(ax, "Deformacion [\mu\epsilon]  (1000 \mu\epsilon = 1 mm/m)");
 legend(ax, ["Crudo", sprintf("Promedio %d muestras", nProm)], "Location", "northwest");
 
-tTodo = [];
-eTodo = [];
-fTodo = [];
-cTodo = [];
+%% Archivo de datos: se crea ya y se va llenando durante la medicion
+nombre  = "ensayo_" + string(datetime("now", "Format", "yyyyMMdd_HHmmss")) + ".csv";
+archivo = fullfile(carpeta, nombre);
+fid = fopen(archivo, "w");
+if fid < 0
+    clear s
+    error("No se pudo crear %s. Revisar que la carpeta exista y se pueda escribir.", archivo);
+end
+fprintf(fid, "t_s,cuentas,def_ue,def_filtrada_ue\n");
+fclose(fid);
+fprintf("Guardando datos en:\n  %s\n", archivo);
+
+tUlt = [];             % ultimos tiempos, solo para calcular fs
+pend = [];             % muestras aun no escritas en el archivo
+nGuardadas = 0;
+tGuardado = tic;
 t0 = [];
 cola = [];             % ultimas muestras para continuar el promedio movil entre bloques
 
@@ -109,14 +126,20 @@ while isvalid(fig)
 
     addpoints(hCrudo, t, ue);
     addpoints(hFilt,  t, uf);
-    tTodo = [tTodo; t];
-    eTodo = [eTodo; ue];
-    fTodo = [fTodo; uf];
-    cTodo = [cTodo; c];
+    tUlt = [tUlt; t];
+    tUlt = tUlt(max(1, end-50):end);
+
+    % Guardar en el archivo cada ~1 s
+    pend = [pend; t, c, ue, uf];
+    if toc(tGuardado) > 1
+        nGuardadas = nGuardadas + guardarBloque(archivo, pend);
+        pend = [];
+        tGuardado = tic;
+    end
 
     xlim(ax, [max(0, t(end) - ventana), max(ventana, t(end))]);
-    if numel(tTodo) > 50
-        fs = 1/mean(diff(tTodo(end-50:end)));
+    if numel(tUlt) > 50
+        fs = 1/mean(diff(tUlt));
         vPuente = c(end)*LSB*1e3;        % mV en el puente SIN tara: comparable con multimetro
         txt = sprintf("fs = %.0f Hz  |  \\epsilon = %.1f \\mu\\epsilon  |  V_{puente} = %.3f mV", ...
                       fs, uf(end), vPuente);
@@ -129,13 +152,26 @@ while isvalid(fig)
     drawnow limitrate
 end
 
-%% Cierre y guardado
+%% Cierre y guardado de lo que falte
+nGuardadas = nGuardadas + guardarBloque(archivo, pend);
 clear s
-datos = table(tTodo, cTodo, eTodo, fTodo, ...
-              'VariableNames', ["t_s", "cuentas", "def_ue", "def_filtrada_ue"]);
-nombre = "ensayo_" + string(datetime("now", "Format", "yyyyMMdd_HHmmss")) + ".csv";
-writetable(datos, nombre);
-fprintf("Datos guardados en %s (%d muestras)\n", nombre, height(datos));
+fprintf("Datos guardados en:\n  %s\n(%d muestras)\n", archivo, nGuardadas);
+
+%% Agrega muestras al final del archivo (abre y cierra cada vez: nada queda a medias)
+function n = guardarBloque(archivo, M)
+    n = size(M, 1);
+    if n == 0
+        return
+    end
+    fid = fopen(archivo, "a");
+    if fid < 0
+        warning("No se pudo escribir en %s", archivo);
+        n = 0;
+        return
+    end
+    fprintf(fid, "%.6f,%d,%.3f,%.3f\n", M.');
+    fclose(fid);
+end
 
 %% Lectura por bloques del puerto serial
 function [tus, c, resto] = leerMuestras(s, resto)
